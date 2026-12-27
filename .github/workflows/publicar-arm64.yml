@@ -1,0 +1,102 @@
+# Va en tu fork, en: .github/workflows/publicar-arm64.yml
+#
+# 1. Cada lunes revisa si OpenGlassARM64 tiene cambios y los trae a tu fork.
+# 2. Si hubo cambios, lanza la compilacion (CI).
+# 3. Cuando CI termina bien, publica los archivos ARM64 como Release,
+#    que no caduca a los 7 dias como los Artifacts.
+name: Publicar ARM64
+
+on:
+  schedule:
+    - cron: "17 14 * * 1"
+  workflow_dispatch:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  sincronizar:
+    if: github.event_name != 'workflow_run'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Traer cambios y compilar si hay algo nuevo
+        run: |
+          if ! tipo=$(gh api -X POST "repos/$GH_REPO/merge-upstream" -f branch=main --jq .merge_type); then
+            echo "::error::No se pudo sincronizar. Entra a tu fork, pulsa 'Sync fork' y luego ejecuta CI a mano."
+            exit 1
+          fi
+          echo "Resultado: $tipo"
+          if [ "$tipo" != "none" ]; then
+            gh workflow run build.yml --ref main
+          fi
+
+  publicar:
+    # Solo compilaciones de tu propio main, nunca las de un pull request.
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event != 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Publicar Release
+        run: |
+          set -euo pipefail
+          nombre=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts" \
+            --jq '[.artifacts[].name | select(endswith("-ARM64-unsigned"))][0] // ""')
+          if [ -z "$nombre" ]; then
+            echo "::error::La compilacion no dejo un archivo ARM64."
+            exit 1
+          fi
+          version=${nombre%-ARM64-unsigned}
+          etiqueta="$version-arm64-${SHA:0:7}"
+          if gh release view "$etiqueta" >/dev/null 2>&1; then
+            echo "$etiqueta ya existe, no hay nada que hacer."
+            exit 0
+          fi
+
+          carpeta="OpenGlass-$version-ARM64"
+          gh run download "$RUN_ID" -n "$nombre" -D "$carpeta"
+          test -s "$carpeta/OpenGlassHost.exe"
+          test -s "$carpeta/legacy/OpenGlass.dll"
+          cp LICENSE.txt "$carpeta/"
+          if [ -f instalar_vidrio.ps1 ]; then cp instalar_vidrio.ps1 "$carpeta/"; fi
+          zip -qr "$carpeta.zip" "$carpeta"
+          sha256sum "$carpeta.zip" > "$carpeta.zip.sha256"
+
+          {
+            echo "Automatic, **unsigned** ARM64 build of OpenGlass. Community build, not an official release."
+            echo
+            echo "- Source: https://github.com/$GH_REPO/tree/$SHA"
+            echo "- Build log: https://github.com/$GH_REPO/actions/runs/$RUN_ID"
+            echo "- ARM64 port: https://github.com/1234567890zzppap/OpenGlassARM64"
+            echo "- Original project: https://github.com/ALTaleX531/OpenGlass (GPLv3)"
+            echo
+            echo "It runs inside DWM and can crash the desktop. Take a backup or VM snapshot first."
+            echo "Included script \`instalar_vidrio.ps1\` supports Windows 11 24H2 (26100) only."
+          } > notas.md
+          gh release create "$etiqueta" "$carpeta.zip" "$carpeta.zip.sha256" \
+            --target "$SHA" --prerelease --title "OpenGlass $version ARM64 (${SHA:0:7})" --notes-file notas.md
